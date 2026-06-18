@@ -11,12 +11,23 @@ from sklearn.metrics import accuracy_score, classification_report, confusion_mat
 import joblib
 import json
 import os
+import mysql.connector
 
 # ============================================================
 # OPTIMIZED FRESHGUARD MODEL TRAINING v4
 # ============================================================
 # Goal: Realistic 85-90% accuracy with balanced regularization
 # ============================================================
+
+# ──────────────────────────────────────────────────────────
+# MYSQL CONFIG (must match app.py)
+# ──────────────────────────────────────────────────────────
+DB_CONFIG = {
+    'host': os.environ.get('MYSQL_HOST', 'localhost'),
+    'user': os.environ.get('MYSQL_USER', 'root'),
+    'password': os.environ.get('MYSQL_PASSWORD', 'root'),
+    'database': os.environ.get('MYSQL_DATABASE', 'freshguard_db')
+}
 
 print("\n" + "="*70)
 print("   FreshGuard v4 — Optimized Training Pipeline")
@@ -28,7 +39,7 @@ print("="*70)
 # ──────────────────────────────────────────────────────────
 print("\n[1] Loading dataset...")
 df = pd.read_excel('food_spoliage_final.xlsx')
-print(f"    ✓ {df.shape[0]:,} records × {df.shape[1]} columns")
+print(f"    ✓ Excel dataset: {df.shape[0]:,} records × {df.shape[1]} columns")
 
 # Normalize labels to simple, clean names
 label_map = {
@@ -39,9 +50,84 @@ label_map = {
 df["Label"] = df["Spoilage_Status"].map(label_map)
 df = df.dropna(subset=["Label"])
 
-print(f"    ✓ Label distribution:")
+# ──────────────────────────────────────────────────────────
+# 1b. LOAD MYSQL HISTORICAL PREDICTION DATA
+# ──────────────────────────────────────────────────────────
+print("\n[1b] Fetching historical predictions from MySQL...")
+
+# Load food_metadata.json to look up per-food thresholds
+with open('food_metadata.json', 'r') as f:
+    food_meta = json.load(f)
+
+thresholds = food_meta.get('thresholds', {})
+
+try:
+    conn = mysql.connector.connect(**DB_CONFIG)
+    cursor = conn.cursor(dictionary=True)
+    cursor.execute("SELECT * FROM prediction_history")
+    rows = cursor.fetchall()
+    cursor.close()
+    conn.close()
+
+    if rows:
+        mysql_records = []
+        skipped = 0
+        for row in rows:
+            food = row.get('food_name', '')
+            t = thresholds.get(food, {})
+
+            # Skip records where we can't look up thresholds
+            if not t:
+                skipped += 1
+                continue
+
+            # Map MySQL status → training label
+            status_map = {"SAFE": "Safe", "WARNING": "Warning", "CRITICAL": "Spoiled"}
+            label = status_map.get(row.get('status', ''), None)
+            if label is None:
+                skipped += 1
+                continue
+
+            mysql_records.append({
+                "Temperature_C":           row['temp'],
+                "Humidity_Pct":            row['humidity'],
+                "Transit_Duration_Hours":  row['transit_hours'],
+                "Min_Optimal_Temp_C":      t.get('Min_Optimal_Temp_C', 0),
+                "Max_Optimal_Temp_C":      t.get('Max_Optimal_Temp_C', 25),
+                "Min_Optimal_Humidity_Pct":t.get('Min_Optimal_Humidity_Pct', 40),
+                "Max_Optimal_Humidity_Pct":t.get('Max_Optimal_Humidity_Pct', 80),
+                "Base_Shelf_Life_Hours":   t.get('Base_Shelf_Life_Hours', 168),
+                "Food_Category":           row['category'],
+                "Season":                  row['season'],
+                # Use actual gas sensor values stored in MySQL
+                "CO2_ppm":                 float(row.get('co2_ppm', 400.0)),
+                "Ethylene_ppm":            float(row.get('ethylene_ppm', 0.0)),
+                "NH3_ppm":                 float(row.get('nh3_ppm', 0.0)),
+                "H2S_ppm":                 float(row.get('h2s_ppm', 0.0)),
+                "Label":                   label
+            })
+
+        if mysql_records:
+            df_mysql = pd.DataFrame(mysql_records)
+            df_combined = pd.concat([df, df_mysql], ignore_index=True)
+            print(f"    ✓ MySQL records fetched : {len(rows)}")
+            print(f"    ✓ Records merged        : {len(mysql_records)}")
+            print(f"    ✓ Records skipped       : {skipped} (unknown food or status)")
+            print(f"    ✓ Combined dataset size : {len(df_combined):,} records")
+            df = df_combined
+        else:
+            print(f"    ⚠ No usable MySQL records found. Using Excel only.")
+    else:
+        print("    ⚠ MySQL table is empty. Using Excel dataset only.")
+
+except Exception as e:
+    print(f"    ⚠ MySQL connection failed: {e}")
+    print("    ⚠ Proceeding with Excel dataset only.")
+
+print(f"\n    ✓ Final Label distribution:")
 for label, count in df["Label"].value_counts().items():
     print(f"      - {label:10s}: {count:5d} ({count/len(df)*100:5.1f}%)")
+
 
 # ──────────────────────────────────────────────────────────
 # 2. FEATURE ENGINEERING (Enhanced)

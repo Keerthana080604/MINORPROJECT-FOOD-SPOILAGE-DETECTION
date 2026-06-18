@@ -1,15 +1,15 @@
 {
     "model_type": "Ensemble (RF + XGBoost)",
     "version": "v4",
-    "xgboost_accuracy": 0.86875,
-    "random_forest_accuracy": 0.825,
-    "ensemble_accuracy": 0.8609375,
-    "xgboost_train_accuracy": 0.9069585613760751,
-    "random_forest_train_accuracy": 0.8424550430023455,
-    "cv_mean_xgb": 0.8605330594679186,
-    "cv_std_xgb": 0.008198485164875279,
-    "cv_mean_rf": 0.8195730633802818,
-    "cv_std_rf": 0.01648298018059208,
+    "xgboost_accuracy": 0.875195007800312,
+    "random_forest_accuracy": 0.8455538221528861,
+    "ensemble_accuracy": 0.8658346333853354,
+    "xgboost_train_accuracy": 0.9125341663412729,
+    "random_forest_train_accuracy": 0.8559156579461148,
+    "cv_mean_xgb": 0.8647723283931358,
+    "cv_std_xgb": 0.012350302983339275,
+    "cv_mean_rf": 0.8179270670826833,
+    "cv_std_rf": 0.0089644168716974,
     "features": [
         "Temperature_C",
         "Humidity_Pct",
@@ -46,7 +46,7 @@
         "Winter"
     ],
     "ensemble_weights": {
-        "random_forest": 0.48781029497761746,
-        "xgboost": 0.5121897050223826
+        "random_forest": 0.4860803238426296,
+        "xgboost": 0.5139196761573703
     }
 }

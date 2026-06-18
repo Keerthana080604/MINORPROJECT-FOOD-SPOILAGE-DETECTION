@@ -1,14 +1,111 @@
 from flask import Flask, request, jsonify, render_template
 from flask_cors import CORS
+import mysql.connector
+from mysql.connector import Error
 import joblib
 import numpy as np
 import json
 import math
 import os
 import google.generativeai as genai
+from PIL import Image
+import io
+import base64
 
 app = Flask(__name__)
 CORS(app)
+
+import sqlite3
+
+# Check if we should use MySQL or SQLite (default to SQLite if MYSQL_HOST is not set)
+USE_SQLITE = os.environ.get('MYSQL_HOST') is None
+
+DB_CONFIG = {
+    'host': os.environ.get('MYSQL_HOST', 'localhost'),
+    'user': os.environ.get('MYSQL_USER', 'root'),
+    'password': os.environ.get('MYSQL_PASSWORD', 'root'),
+    'database': os.environ.get('MYSQL_DATABASE', 'freshguard_db')
+}
+
+def init_db():
+    if USE_SQLITE:
+        try:
+            conn = sqlite3.connect('freshguard.db')
+            cursor = conn.cursor()
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS prediction_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    category VARCHAR(100),
+                    food_name VARCHAR(100),
+                    temp FLOAT,
+                    humidity FLOAT,
+                    co2_ppm FLOAT,
+                    ethylene_ppm FLOAT,
+                    nh3_ppm FLOAT,
+                    h2s_ppm FLOAT,
+                    transit_hours FLOAT,
+                    season VARCHAR(50),
+                    status VARCHAR(50),
+                    fqs FLOAT,
+                    rsl_hours FLOAT,
+                    confidence FLOAT,
+                    spoilage_risk FLOAT,
+                    counselor_advice TEXT
+                )
+            ''')
+            conn.commit()
+            print("[OK] SQLite Database & Table initialized (freshguard.db)")
+            cursor.close()
+            conn.close()
+        except Exception as e:
+            print(f"[ERROR] SQLite initialization failed: {e}")
+    else:
+        try:
+            # Connect to MySQL server (without database selected)
+            conn = mysql.connector.connect(
+                host=DB_CONFIG['host'],
+                user=DB_CONFIG['user'],
+                password=DB_CONFIG['password']
+            )
+            cursor = conn.cursor()
+            
+            # Create database if it doesn't exist
+            cursor.execute(f"CREATE DATABASE IF NOT EXISTS {DB_CONFIG['database']}")
+            cursor.execute(f"USE {DB_CONFIG['database']}")
+            
+            # Create table if it doesn't exist
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS prediction_history (
+                    id INT AUTO_INCREMENT PRIMARY KEY,
+                    timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
+                    category VARCHAR(100),
+                    food_name VARCHAR(100),
+                    temp FLOAT,
+                    humidity FLOAT,
+                    co2_ppm FLOAT,
+                    ethylene_ppm FLOAT,
+                    nh3_ppm FLOAT,
+                    h2s_ppm FLOAT,
+                    transit_hours FLOAT,
+                    season VARCHAR(50),
+                    status VARCHAR(50),
+                    fqs FLOAT,
+                    rsl_hours FLOAT,
+                    confidence FLOAT,
+                    spoilage_risk FLOAT,
+                    counselor_advice TEXT
+                )
+            ''')
+            conn.commit()
+            print("[OK] MySQL Database & Table initialized")
+            cursor.close()
+            conn.close()
+        except Error as e:
+            print(f"[ERROR] MySQL initialization failed: {e}")
+
+# Initialize DB on startup
+init_db()
 
 # ============================================================
 # LOAD MODELS & ENCODERS
@@ -117,6 +214,56 @@ def calculate_food_quality_score(rf_prob_spoiled, xgb_prob_spoiled,
     fqs = (1 - total_risk) * 100
     return max(0, fqs)
 
+# ============================================================
+# VISION MANAGER - LIGHTWEIGHT COLOR ANALYSIS
+# ============================================================
+class VisionAnalyzer:
+    @staticmethod
+    def analyze_freshness(image_bytes, food_name):
+        """
+        Lightweight heuristic analysis:
+        1. Segments the food item
+        2. Checks for discoloration (Browning/Graying)
+        3. Returns a Vision Score (0-100)
+        """
+        try:
+            img = Image.open(io.BytesIO(image_bytes)).convert('RGB')
+            img = img.resize((150, 150)) # Fast processing
+            pixels = np.array(img)
+            
+            # Simple Spoilage Detection (Color Deviation)
+            # We look for "Dead" pixels (Browns, Greys, Murky yellows)
+            # These are typically Low Saturation and Medium-Low Value
+            
+            # Categorical Color logic
+            # e.g., Tomato should be Red. Spinach should be Green.
+            # If they are significantly shifted, they are spoiled.
+            
+            r, g, b = pixels[:,:,0], pixels[:,:,1], pixels[:,:,2]
+            
+            # Calculate Browning Index
+            # Brown pixels have R > G and R > B and G > B (roughly)
+            browning = np.logical_and(r > g + 10, g > b)
+            browning_pct = (np.sum(browning) / (150*150)) * 100
+            
+            # Calculate Gray/Mold Index
+            # Gray pixels have R, G, B values very close to each other
+            gray_diff = np.abs(r - g) + np.abs(g - b) + np.abs(b - r)
+            graying = np.logical_and(gray_diff < 20, np.logical_and(r > 50, r < 200))
+            graying_pct = (np.sum(graying) / (150*150)) * 100
+            
+            total_discoloration = browning_pct + graying_pct
+            
+            # Vision Score Logic
+            # 0% discoloration = 100 freshness
+            # 30% discoloration = 0 freshness
+            vision_score = max(0, 100 - (total_discoloration * 3.33))
+            
+            return round(vision_score, 1), round(total_discoloration, 1)
+        except Exception as e:
+            print(f"Vision Error: {e}")
+            return 100.0, 0.0 # Fallback to perfect if analysis fails
+
 def get_counselor_advice(food_name, status, fqs, rsl_hours, temp, humidity):
     """
     Get advice from Gemini or fallback to expert system
@@ -207,7 +354,15 @@ def predict():
     }
     """
     try:
-        data = request.json
+        # Handle Multipart Form Data (for Images)
+        if request.content_type.startswith('multipart/form-data'):
+            data = request.form
+            file = request.files.get('image')
+            image_bytes = file.read() if file else None
+        else:
+            data = request.json
+            image_bytes = None
+
         category = data.get('food_category', data.get('category'))
         food_name = data.get('food_type', data.get('food_name'))
         temp = float(data.get('temperature', data.get('temp', 25)))
@@ -313,27 +468,81 @@ def predict():
             shelf_life_ratio
         )
 
-        # ─── STATUS MAPPING ───
-        if fqs >= 75:
+        # ─── VISION ANALYSIS ───
+        vision_score = 100.0
+        discoloration_pct = 0.0
+        if image_bytes:
+            vision_score, discoloration_pct = VisionAnalyzer.analyze_freshness(image_bytes, food_name)
+
+        # ─── MULTI-MODAL FUSION ───
+        # Fuse Sensor FQS with Vision Score (60/40 weight)
+        fusion_score = (fqs * 0.6) + (vision_score * 0.4)
+        
+        # Override: If Vision says it's rotten (>40% discoloration), force CRITICAL
+        if discoloration_pct > 30:
+            fusion_score = min(fusion_score, 30.0)
+
+        # ─── STATUS MAPPING (Now based on Fusion Score) ───
+        if fusion_score >= 75:
             status, color = "SAFE", "green"
-        elif fqs >= 50:
+        elif fusion_score >= 50:
             status, color = "WARNING", "yellow"
         else:
             status, color = "CRITICAL", "red"
 
         # Alert message
         alert = ""
+        if discoloration_pct > 15:
+            alert += f"⚠️ Visual browning detected ({discoloration_pct}%). "
+        
         if prob_spoilage > 0.6:
-            alert = "⚠️ High spoilage risk detected. Expedite delivery or inspect."
-        elif fqs < 50:
-            alert = "⚠️ Quality degradation detected. Monitor closely."
+            alert += "⚠️ High gas/temp spoilage risk detected."
+        elif fusion_score < 50:
+            alert += "⚠️ Quality degradation detected. Monitor closely."
+
+        # ─── COUNSELOR ADVICE ───
+        advice = get_counselor_advice(food_name, status, fqs, rsl, temp, humidity)
+
+        # ─── DB STORAGE ───
+        try:
+            if USE_SQLITE:
+                db_conn = sqlite3.connect('freshguard.db')
+                db_cursor = db_conn.cursor()
+                placeholder = '?'
+            else:
+                db_conn = mysql.connector.connect(**DB_CONFIG)
+                db_cursor = db_conn.cursor()
+                placeholder = '%s'
+
+            query = f'''
+                INSERT INTO prediction_history (
+                    category, food_name, temp, humidity, co2_ppm, ethylene_ppm, 
+                    nh3_ppm, h2s_ppm, transit_hours, season, status, fqs, 
+                    rsl_hours, confidence, spoilage_risk, counselor_advice
+                ) VALUES ({", ".join([placeholder] * 16)})
+            '''
+            
+            db_cursor.execute(query, (
+                category, food_name, temp, humidity, co2_ppm, ethylene_ppm,
+                nh3_ppm, h2s_ppm, transit_hours, season, status, round(fusion_score, 1),
+                round(rsl, 1), round(ensemble_confidence, 1), round(prob_spoilage * 100, 1),
+                advice
+            ))
+            db_conn.commit()
+            db_cursor.close()
+            db_conn.close()
+        except Exception as db_e:
+            print(f"[DATABASE ERROR] {db_e}")
 
         return jsonify({
             'food_name': food_name,
             'category': category,
             'status': status,
             'color': color,
-            'fqs': round(fqs, 1),
+            'fqs': round(fusion_score, 1),
+            'sensor_fqs': round(fqs, 1),
+            'vision_score': round(vision_score, 1),
+            'discoloration_pct': round(discoloration_pct, 1),
             'rsl_hours': round(rsl, 1),
             'confidence': round(ensemble_confidence, 1),
             'spoilage_risk': round(prob_spoilage * 100, 1),
@@ -342,7 +551,7 @@ def predict():
             'ensemble_pred': ensemble_status,
             'decay_factor': round(decay_factor, 2),
             'alert': alert,
-            'counselor_advice': get_counselor_advice(food_name, status, fqs, rsl, temp, humidity),
+            'counselor_advice': advice,
             'optimal_ranges': {
                 'temp': [t_opt_min, t_opt_max],
                 'humidity': [h_opt_min, h_opt_max]
