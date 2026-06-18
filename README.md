@@ -1,9 +1,8 @@
-# FreshSense 🍎
+# FreshSense 
 
 **Real-Time Food Spoilage Detection Using Ensemble Machine Learning**
 
 ![Python Version](https://img.shields.io/badge/Python-3.8%2B-blue)
-![License](https://img.shields.io/badge/License-MIT-green)
 ![Status](https://img.shields.io/badge/Status-Active-success)
 ![Accuracy](https://img.shields.io/badge/Accuracy-85%25-brightgreen)
 
