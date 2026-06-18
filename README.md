@@ -202,17 +202,6 @@ All included in `requirements.txt`
 
 ---
 
-## 🎓 Research Paper
-
-Complete IEEE-format research paper template included in `docs/freshsense_paper.tex`
-
-To use:
-1. Go to https://www.overleaf.com (free)
-2. Upload `freshsense_paper.tex`
-3. Edit your data/results
-4. Click "Recompile"
-5. Download PDF
-
 ---
 
 ## 🔄 Workflow
